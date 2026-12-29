@@ -2147,15 +2147,33 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
  * apple,fan-guard-keys: temperature channels (discovered or described) watched
  * while a fan is in manual mode. Keys this SMC lacks are skipped; if the
  * property is there and none is left, manual control is refused (fail closed).
+ *
+ * The device tree comes from the boot loader and can be older than the kernel.
+ * A J873g without the property gets what its current device tree says: the SoC
+ * die keys, 100 C and 10 C.
  */
 static void macsmc_hwmon_parse_guard_keys(struct macsmc_hwmon *hwmon)
 {
 	struct device_node *np = hwmon->dev->of_node;
-	int i, n = of_property_count_strings(np, "apple,fan-guard-keys");
+	const char *list = "apple,fan-guard-keys";
+	int i, n = of_property_count_strings(np, list);
+	bool old_dt = false;
 
+	if (n <= 0 && !of_property_present(np, list) &&
+	    of_machine_is_compatible("apple,j873g")) {
+		list = "apple,soc-die-keys";
+		n = of_property_count_strings(np, list);
+		old_dt = true;
+	}
 	if (n <= 0)
 		return;
 	hwmon->fan.guard_listed = true;
+	if (old_dt) {
+		hwmon->fan.guard_limit = 100000;
+		hwmon->fan.guard_hyst = 10000;
+		dev_info(hwmon->dev, "device tree without fan guard: using the J873g's values\n");
+		goto keys;
+	}
 	if (of_property_read_u32(np, "apple,fan-guard-millicelsius", &hwmon->fan.guard_limit) ||
 	    !hwmon->fan.guard_limit) {
 		hwmon->fan.guard_limit = 0;
@@ -2169,11 +2187,12 @@ static void macsmc_hwmon_parse_guard_keys(struct macsmc_hwmon *hwmon)
 		dev_warn(hwmon->dev, "apple,fan-guard-hysteresis-millicelsius is missing or not below the limit: manual fan control is refused\n");
 	}
 
+keys:
 	for (i = 0; i < n; i++) {
 		struct macsmc_hwmon_sensor *sensor;
 		const char *key;
 
-		if (of_property_read_string_index(np, "apple,fan-guard-keys", i, &key) ||
+		if (of_property_read_string_index(np, list, i, &key) ||
 		    strlen(key) != 4) {
 			dev_warn(hwmon->dev, "ignoring an invalid fan guard key\n");
 			continue;
