@@ -721,7 +721,7 @@ static int dcp_iboot_check_audio_dma_ready(struct apple_dcp *dcp)
  * post-probe autosuspend window lets dart-disp0-isoc's later runtime suspend
  * read registers from a powered-off block (synchronous external abort).
  */
-static bool dcp_iboot_audio_dma_busy(struct apple_dcp *dcp)
+bool dcp_iboot_audio_dma_busy(struct apple_dcp *dcp)
 {
 	struct device_node *ep, *audio, *dma, *dart_np;
 	struct platform_device *pdev;

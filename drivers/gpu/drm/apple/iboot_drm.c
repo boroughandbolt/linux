@@ -464,6 +464,14 @@ static int iboot_wait_audio_idle(struct apple_dcp *dcp)
 	return dcp_iboot_wait_audio_dma_idle(dcp);
 }
 
+static bool iboot_audio_busy(struct apple_dcp *dcp)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(iboot_audio_busy, dcp);
+#endif
+	return dcp_iboot_audio_dma_busy(dcp);
+}
+
 static void iboot_update_edid(struct dcp_iboot *ib)
 {
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
@@ -520,6 +528,37 @@ static void iboot_hdmi_mark_reprobe(struct dcp_iboot *ib)
 	}
 }
 
+/*
+ * Releasing the DPTX port makes the firmware power the display off at once,
+ * with the ADMAC and the DART of its audio in it. If userspace has the PCM
+ * open, they are resumed until it closes it, and their register accesses after
+ * the release abort. So a link is only released with its audio closed, which
+ * keeps a new stream off the DMA, and both of them runtime-suspended.
+ *
+ * Returns true if the release has to wait. The link then stays up, detect()
+ * closes the audio, and hpd_work looks again.
+ */
+static bool iboot_defer_release(struct dcp_iboot *ib, bool gone)
+{
+	struct apple_dcp *dcp = ib->dcp;
+
+	if ((ib->audio_closed || !gone) && !iboot_audio_busy(dcp)) {
+		ib->release_pending = false;
+		return false;
+	}
+	if (!ib->release_pending) {
+		ib->release_pending = true;
+		ib->release_warn = jiffies + 10 * HZ;
+	} else if (time_after(jiffies, ib->release_warn)) {
+		dev_warn(dcp->dev, "sink gone, but its audio is still in use: link not released\n");
+		ib->release_warn = jiffies + 60 * HZ;
+	}
+	/* Still up, whatever HPD does meanwhile. */
+	ib->disp.hpd = 1;
+	dcp_iboot_hpd_event(ib);
+	return true;
+}
+
 static enum drm_connector_status
 iboot_connector_detect(struct drm_connector *connector, bool force)
 {
@@ -530,6 +569,8 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 	bool flipped = false;
 	bool link_changed = false;
 	bool hdmi_recover = false;
+	bool close_audio;
+	bool release;
 	int prev_hpd;
 	int hpd;
 
@@ -555,8 +596,16 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		status = connector_status_unknown;
 		goto out;
 	}
+	/* A sink that comes back before the old link is released gets a new one. */
+	if (!disp->hpd) {
+		ib->release_pending = false;
+	} else if (ib->release_pending && hpd) {
+		hpd = 0;
+		dcp_iboot_hpd_event(ib);
+	}
 	if (!hpd) {
-		ib->hpd_bounce_count = 0;
+		if (!ib->release_pending)
+			ib->hpd_bounce_count = 0;
 		ib->hdmi_reprobe_count = 0;
 		if (disp->hdmi && ib->hdmi_link_needs_recovery && !disp->hpd) {
 			ib->hdmi_link_needs_recovery = false;
@@ -601,10 +650,20 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			goto out;
 		}
 	}
+	release = (disp->usbc || disp->hdmi) &&
+		  (!hpd || ib->powered || (disp->hdmi && prev_hpd));
+	if ((hpd != disp->hpd || hdmi_recover) &&
+	    release && iboot_defer_release(ib, !hpd)) {
+		status = connector_status_disconnected;
+		goto out;
+	}
 	if (hpd != disp->hpd || hdmi_recover) {
 		dev_info(dcp->dev, "sink %s\n", hpd ? "plugged" : "unplugged");
 		disp->hpd = hpd;
 		link_changed = true;
+		/* The firmware may start the audio of a new sink. */
+		if (hpd)
+			ib->audio_closed = false;
 		if (!hpd && disp->hdmi) {
 			ib->hdmi_link_needs_recovery = false;
 			ib->hdmi_reprobe_count = 0;
@@ -616,7 +675,7 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		 * PHY on plug or after deep sleep disconnected the link.
 		 */
 		if (disp->usbc || disp->hdmi) {
-			if (!hpd || ib->powered || (disp->hdmi && prev_hpd)) {
+			if (release) {
 				int pwret = 0;
 
 				iboot_cancel_swap_locked(ib);
@@ -783,10 +842,14 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			 !!ib->nr_tmodes) ?
 			connector_status_connected : connector_status_disconnected;
 out:
+	/* Once per sink: with a HDMI port, hpd_work looks four times a second. */
+	close_audio = status == connector_status_disconnected &&
+		      !ib->audio_closed;
+	ib->audio_closed = status == connector_status_disconnected;
 	mutex_unlock(&ib->lock);
 	if (link_changed)
 		iboot_hdcp_link_changed(dcp);
-	if (status == connector_status_disconnected)
+	if (close_audio)
 		iboot_av_disconnect(dcp);
 	return status;
 }
@@ -1218,6 +1281,8 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 		connect_audio = true;
 	}
 out:
+	if (connect_audio)
+		ib->audio_closed = false;
 	mutex_unlock(&ib->lock);
 	if (connect_audio)
 		av_service_connect(dcp);
@@ -1362,9 +1427,10 @@ static int iboot_relink_release_hw(struct dcp_iboot *ib)
 	if (hook && ib && ib == target)
 		return hook(ib);
 #endif
-	ret = t8152_dptx_disconnect(disp, 0);
+	/* The release powers the display off, see iboot_defer_release(). */
+	ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
 	if (!ret)
-		ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
+		ret = t8152_dptx_disconnect(disp, 0);
 	if (!ret)
 		ret = ibootep_set_power(ib->dcp, false);
 	if (!ret) {

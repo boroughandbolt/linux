@@ -97,6 +97,11 @@ struct dcp_iboot {
 	unsigned int nr_cmodes;
 	struct iboot_timing_mode cur_mode;
 	bool mode_set;
+	/* detect() closed the audio service of a sink that is gone */
+	bool audio_closed;
+	/* The sink is gone, its link stays up until its audio DMA has ended */
+	bool release_pending;
+	unsigned long release_warn;
 	/* SET_MODE of cur_mode failed; the next plug sets it again */
 	bool mode_failed;
 	/* USB-C: connect the sink anew when it stopped answering */
@@ -146,6 +151,7 @@ int dcp_iboot_probe(struct apple_dcp *dcp);
 void dcp_iboot_remove(struct apple_dcp *dcp);
 int dcp_iboot_suspend(struct apple_dcp *dcp);
 int dcp_iboot_resume(struct apple_dcp *dcp);
+bool dcp_iboot_audio_dma_busy(struct apple_dcp *dcp);
 int dcp_iboot_wait_audio_dma_idle(struct apple_dcp *dcp);
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib);
 int dcp_iboot_get_modes(struct dcp_iboot *ib);
