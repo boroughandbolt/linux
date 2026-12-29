@@ -148,6 +148,53 @@ static u32 iboot_mode_fps(const struct drm_display_mode *mode)
 }
 
 /*
+ * The rate to run the refresh timer at for @t, in 16.16: never faster than the
+ * pipe. The firmware queues the swaps, so with a timer that is even a little
+ * faster every frame is shown later than the one before, until the CPU copies
+ * into a buffer that is still being scanned out. A slower timer only repeats a
+ * frame now and then. The rate in the firmware's list can be too high: it lists
+ * 1920x1080 as 60.000 Hz and drives it with CVT timings (J873g: 173 MHz,
+ * 2576x1120), which are 59.963 Hz. So take the lower one of the two, less
+ * 100 ppm for the clocks themselves.
+ */
+static u32 iboot_timer_fps(struct dcp_iboot *ib, const struct iboot_timing_mode *t)
+{
+	u32 fps = le32_to_cpu(t->fps);
+	struct drm_display_mode *cvt;
+
+	if (fps < (24 << 16))
+		return fps;
+	cvt = drm_cvt_mode(&ib->drm, le32_to_cpu(t->width),
+			   le32_to_cpu(t->height), iboot_refresh(t), false,
+			   false, false);
+	if (cvt) {
+		u32 cvt_fps;
+
+		/* CVT's clocks are multiples of 0.25 MHz; drm_cvt_mode() doesn't round. */
+		cvt->clock -= cvt->clock % 250;
+		cvt_fps = iboot_mode_fps(cvt);
+		if (cvt_fps && abs_diff(cvt_fps, fps) < 0x10000)
+			fps = min(fps, cvt_fps);
+		drm_mode_destroy(&ib->drm, cvt);
+	}
+	return fps - fps / 10000;
+}
+
+/*
+ * Make the vblank timer run at @fps, in 16.16. drm_crtc_vblank_start_timer()
+ * takes its interval from crtc->mode, which each modeset sets anew.
+ */
+static void iboot_set_timer_fps(struct drm_crtc *crtc, u32 fps)
+{
+	struct drm_display_mode *mode = &crtc->mode;
+	u64 total = mul_u32_u32(mode->crtc_htotal, mode->crtc_vtotal);
+	u32 clock = div_u64((total * fps) >> 16, 1000);
+
+	if (clock && clock < mode->crtc_clock)
+		mode->crtc_clock = clock;
+}
+
+/*
  * The firmware mode for @mode: same size, refresh rate within 1 Hz (EDID's
  * 59.94 against the firmware's 60.00), the nearest one by the exact rate.
  * The firmware picks the timing from the rate, and next to the sink's
@@ -901,10 +948,10 @@ static void iboot_rect_grow(struct drm_rect *r, const struct drm_rect *add)
 	r->y2 = max(r->y2, add->y2);
 }
 
-/* The current mode's refresh period, from its exact 16.16 rate. */
+/* The current mode's refresh period, the same as the vblank timer's. */
 static s64 iboot_period_ns(struct dcp_iboot *ib)
 {
-	u32 fps = le32_to_cpu(ib->cur_mode.fps);
+	u32 fps = ib->timer_fps ?: le32_to_cpu(ib->cur_mode.fps);
 
 	if (fps < (24 << 16))
 		fps = 60 << 16;
@@ -924,6 +971,7 @@ static bool iboot_scanning_locked(struct dcp_iboot *ib)
 static void iboot_swap_locked(struct dcp_iboot *ib, unsigned int buf, u32 w,
 			      u32 h, u32 pitch)
 {
+	ktime_t sent;
 	int ret;
 
 	if (!iboot_scanning_locked(ib))
@@ -931,6 +979,7 @@ static void iboot_swap_locked(struct dcp_iboot *ib, unsigned int buf, u32 w,
 
 	/* The pipe must see the whole frame before it is swapped in. */
 	wmb();
+	sent = ktime_get();
 	ret = ibootep_set_surface(ib->dcp, ib->scan_dva[buf], w, h, pitch);
 	if (ret) {
 		/* Still on the old buffer, which misses this frame. */
@@ -938,8 +987,9 @@ static void iboot_swap_locked(struct dcp_iboot *ib, unsigned int buf, u32 w,
 		ib->stale[ib->front] = DRM_RECT_INIT(0, 0, INT_MAX / 2, INT_MAX / 2);
 		return;
 	}
-	ib->last_swap = ktime_get();
-	ib->retired[ib->front] = ib->last_swap;
+	/* The call takes about 1 ms: counted in, 60 swaps do not fit in a second. */
+	ib->last_swap = sent;
+	ib->retired[ib->front] = ktime_get();
 	ib->front = buf;
 }
 
@@ -949,9 +999,15 @@ static void iboot_swap_work(struct work_struct *work)
 
 	mutex_lock(&ib->lock);
 	if (ib->pending >= 0) {
+		ktime_t due = ktime_add_ns(ib->last_swap, iboot_period_ns(ib));
+
 		iboot_swap_locked(ib, ib->pending, ib->pending_w,
 				  ib->pending_h, ib->pending_pitch);
 		ib->pending = -1;
+		/* This runs a little after the timer: do not let that add up. */
+		if (ktime_after(ib->last_swap, due) &&
+		    ktime_us_delta(ib->last_swap, due) < 2000)
+			ib->last_swap = due;
 	}
 	mutex_unlock(&ib->lock);
 }
@@ -1014,12 +1070,16 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 	if (ib->pending >= 0) {
 		back = ib->pending;
 	} else {
-		/* The other buffer that left the screen first. */
-		unsigned int a = (ib->front + 1) % DCP_IBOOT_SCANOUT_BUFS;
-		unsigned int b = (ib->front + 2) % DCP_IBOOT_SCANOUT_BUFS;
 		s64 wait;
 
-		back = ktime_before(ib->retired[a], ib->retired[b]) ? a : b;
+		/* The other buffer that left the screen first. */
+		back = (ib->front + 1) % DCP_IBOOT_SCANOUT_BUFS;
+		for (unsigned int i = 2; i < DCP_IBOOT_SCANOUT_BUFS; i++) {
+			unsigned int b = (ib->front + i) % DCP_IBOOT_SCANOUT_BUFS;
+
+			if (ktime_before(ib->retired[b], ib->retired[back]))
+				back = b;
+		}
 		/* Off screen for a full refresh: only after a mode change. */
 		wait = period - ktime_to_ns(ktime_sub(ktime_get(), ib->retired[back]));
 		if (ib->mode_set && wait > 0)
@@ -1143,6 +1203,7 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 		return ret;
 	}
 	ib->cur_mode = *t;
+	ib->timer_fps = iboot_timer_fps(ib, t);
 	ib->mode_set = true;
 	ib->mode_failed = false;
 	/* The buffers hold the old geometry: the next frame is copied whole. */
@@ -1223,6 +1284,7 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	const struct iboot_timing_mode *t;
 	const struct iboot_color_mode *c;
 	bool connect_audio = false;
+	u32 timer_fps = 0;
 	int ret;
 
 	mutex_lock(&ib->lock);
@@ -1230,6 +1292,7 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	c = iboot_find_color(ib);
 	if (!t || !c)
 		goto out;
+	timer_fps = iboot_timer_fps(ib, t);
 	ib->enabled = true;
 	if (!ib->powered) {
 		/* The PHY starts cold first; the firmware then trains. */
@@ -1286,6 +1349,7 @@ out:
 	mutex_unlock(&ib->lock);
 	if (connect_audio)
 		av_service_connect(dcp);
+	iboot_set_timer_fps(crtc, timer_fps);
 	drm_crtc_vblank_on(crtc);
 }
 
@@ -1344,9 +1408,67 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_dev_exit(idx);
 }
 
+/*
+ * The commit's plane update copies the frame, 4 ms at 1920x1080 on a J873g.
+ * Compositors commit shortly before the tick they aim at, so the copy often
+ * ends after it. Armed only then, the event would wait for the tick after that
+ * and the compositor would draw every other frame. So remember the tick count
+ * from before the copy.
+ */
+static void iboot_flip_begin(struct dcp_iboot *ib)
+{
+	ib->flip_vblank_ref = !drm_crtc_vblank_get(&ib->crtc);
+	if (ib->flip_vblank_ref)
+		ib->flip_vblank = drm_crtc_accurate_vblank_count(&ib->crtc);
+}
+
+/*
+ * A frame that was committed before a tick completes at that tick, or as soon
+ * as it is copied if the tick has passed meanwhile. The client's buffer is
+ * free then: only the copy is scanned out. Still at most one event per tick.
+ */
+static void iboot_flip_end(struct dcp_iboot *ib, struct drm_pending_vblank_event *event)
+{
+	struct drm_crtc *crtc = &ib->crtc;
+	bool ref = ib->flip_vblank_ref;
+
+	ib->flip_vblank_ref = false;
+	spin_lock_irq(&ib->drm.event_lock);
+	if (event && ref && drm_crtc_accurate_vblank_count(crtc) == ib->flip_vblank) {
+		/* Takes over the reference. */
+		drm_crtc_arm_vblank_event(crtc, event);
+		ref = false;
+	} else if (event) {
+		drm_crtc_send_vblank_event(crtc, event);
+	}
+	spin_unlock_irq(&ib->drm.event_lock);
+	if (ref)
+		drm_crtc_vblank_put(crtc);
+}
+
+static void iboot_crtc_atomic_begin(struct drm_crtc *crtc,
+				    struct drm_atomic_commit *state)
+{
+	if (drm_atomic_get_new_crtc_state(state, crtc)->event)
+		iboot_flip_begin(to_dcp_iboot(crtc->dev));
+}
+
+static void iboot_crtc_atomic_flush(struct drm_crtc *crtc,
+				    struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_pending_vblank_event *event = new->event;
+
+	if (!event)
+		return;
+	new->event = NULL;
+	iboot_flip_end(to_dcp_iboot(crtc->dev), event);
+}
+
 static const struct drm_crtc_helper_funcs iboot_crtc_helper = {
 	.atomic_check = iboot_crtc_atomic_check,
-	.atomic_flush = drm_crtc_vblank_atomic_flush,
+	.atomic_begin = iboot_crtc_atomic_begin,
+	.atomic_flush = iboot_crtc_atomic_flush,
 	.atomic_enable = iboot_crtc_atomic_enable,
 	.atomic_disable = iboot_crtc_atomic_disable,
 };
@@ -1715,6 +1837,130 @@ static struct iboot_test_ctx *iboot_test_alloc_ctx(struct kunit *test,
 	KUNIT_ASSERT_EQ(test, ret, 0);
 
 	return tctx;
+}
+
+/* 1080p60 runs at 59.963 Hz (CVT), whatever the list says. */
+static void iboot_test_timer_not_faster(struct kunit *test)
+{
+	static const struct { u16 w, h; u32 fps, max, min; } modes[] = {
+		{ 1920, 1080, 60 << 16, 3929724, 3929200 },	/* 173 MHz / (2576 * 1120) */
+		{ 2560, 1440, 3928949, 3928949, 3928400 },	/* EDID's 59.951: below CVT's */
+		{ 1920, 1080, 0x003bf0a4, 0x003bf0a4, 0x003bee00 },	/* 59.94: below CVT's */
+	};
+	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-timer-rate");
+	struct iboot_timing_mode t = {};
+	struct drm_crtc *crtc;
+
+	KUNIT_ASSERT_NOT_NULL(test, tctx);
+	for (int i = 0; i < ARRAY_SIZE(modes); i++) {
+		u32 fps;
+
+		t.width = cpu_to_le32(modes[i].w);
+		t.height = cpu_to_le32(modes[i].h);
+		t.fps = cpu_to_le32(modes[i].fps);
+		fps = iboot_timer_fps(tctx->ib, &t);
+		KUNIT_EXPECT_LT(test, fps, modes[i].max);
+		KUNIT_EXPECT_GT(test, fps, modes[i].min);
+	}
+	t.fps = 0;
+	KUNIT_EXPECT_EQ(test, iboot_timer_fps(tctx->ib, &t), 0);
+
+	/* The running vblank timer: 148.5 MHz for 60.000 Hz becomes 59.963 Hz, once. */
+	t.valid = cpu_to_le32(1);
+	t.fps = cpu_to_le32(60 << 16);
+	tctx->ib->scan[0].size = 1920 * 1080 * 4;
+	tctx->ib->tmodes = &t;
+	tctx->ib->nr_tmodes = 1;
+	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(tctx->ib), 0);
+	crtc = &tctx->ib->crtc;
+	crtc->mode = (struct drm_display_mode) {
+		.clock = 148500, .hdisplay = 1920, .htotal = 2200, .vdisplay = 1080, .vtotal = 1125,
+		.crtc_clock = 148500, .crtc_hdisplay = 1920, .crtc_htotal = 2200,
+		.crtc_vdisplay = 1080, .crtc_vtotal = 1125,
+	};
+	for (int i = 0; i < 2; i++) {
+		iboot_set_timer_fps(crtc, 3929724);
+		KUNIT_EXPECT_EQ(test, crtc->mode.crtc_clock, 148408);
+	}
+	iboot_set_timer_fps(crtc, 0);
+	drm_crtc_vblank_on(crtc);
+	KUNIT_ASSERT_EQ(test, drm_crtc_vblank_get(crtc), 0);
+	KUNIT_EXPECT_EQ(test, drm_crtc_vblank_crtc(crtc)->framedur_ns, 16676998);
+	KUNIT_EXPECT_EQ(test, ktime_to_ns(drm_crtc_vblank_crtc(crtc)->vblank_timer.interval), 16676998);
+	drm_crtc_vblank_put(crtc);
+	drm_crtc_vblank_off(crtc);
+	tctx->ib->tmodes = NULL;
+	tctx->ib->nr_tmodes = 0;
+}
+
+static void iboot_test_flip_release(struct completion *done) { }
+
+static struct drm_pending_vblank_event *
+iboot_test_flip_event(struct kunit *test, struct completion *done)
+{
+	struct drm_pending_vblank_event *event = kzalloc(sizeof(*event), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, event);
+	init_completion(done);
+	event->base.completion = done;
+	event->base.completion_release = iboot_test_flip_release;
+	return event;
+}
+
+/* The event waits for the next tick, unless one has passed during the copy. */
+static void iboot_test_flip_event_after_copy(struct kunit *test)
+{
+	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-flip-event");
+	struct dcp_iboot *ib = tctx->ib;
+	struct iboot_timing_mode t = {
+		.valid = cpu_to_le32(1),
+		.width = cpu_to_le32(1920),
+		.height = cpu_to_le32(1080),
+		.fps = cpu_to_le32(24U << 16),
+	};
+	struct drm_crtc *crtc = &ib->crtc;
+	struct completion done;
+	u64 count;
+
+	ib->scan[0].size = 1920 * 1080 * 4;
+	ib->tmodes = &t;
+	ib->nr_tmodes = 1;
+	KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(ib), 0);
+	/* 10 Hz, so that a slow machine stays within one refresh. */
+	crtc->mode = (struct drm_display_mode) {
+		.clock = 24750, .hdisplay = 1920, .htotal = 2200, .vdisplay = 1080, .vtotal = 1125,
+		.crtc_clock = 24750, .crtc_hdisplay = 1920, .crtc_htotal = 2200,
+		.crtc_vdisplay = 1080, .crtc_vtotal = 1125,
+	};
+	drm_crtc_vblank_on(crtc);
+
+	/* Start right after a tick. */
+	KUNIT_ASSERT_EQ(test, drm_crtc_vblank_get(crtc), 0);
+	drm_crtc_wait_one_vblank(crtc);
+
+	/* Copied before the next tick: the event comes with that tick. */
+	iboot_flip_begin(ib);
+	count = ib->flip_vblank;
+	iboot_flip_end(ib, iboot_test_flip_event(test, &done));
+	KUNIT_EXPECT_FALSE(test, completion_done(&done));
+	KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&done, 5 * HZ), 0);
+	KUNIT_EXPECT_GT(test, drm_crtc_vblank_count(crtc), count);
+
+	/* A tick passes during the copy: the event comes at once. */
+	drm_crtc_wait_one_vblank(crtc);
+	iboot_flip_begin(ib);
+	drm_crtc_wait_one_vblank(crtc);
+	iboot_flip_end(ib, iboot_test_flip_event(test, &done));
+	KUNIT_EXPECT_TRUE(test, completion_done(&done));
+
+	/* No event, and no reference left behind. */
+	iboot_flip_begin(ib);
+	iboot_flip_end(ib, NULL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&drm_crtc_vblank_crtc(crtc)->refcount), 1);
+	drm_crtc_vblank_put(crtc);
+	drm_crtc_vblank_off(crtc);
+	ib->tmodes = NULL;
+	ib->nr_tmodes = 0;
 }
 
 static void iboot_test_refresh_u32_overflow(struct kunit *test)
@@ -2784,6 +3030,8 @@ static void iboot_test_hdmi_recovery_without_hpd_gpio(struct kunit *test)
 
 static struct kunit_case iboot_drm_test_cases[] = {
 	KUNIT_CASE(iboot_test_refresh_u32_overflow),
+	KUNIT_CASE(iboot_test_timer_not_faster),
+	KUNIT_CASE(iboot_test_flip_event_after_copy),
 	KUNIT_CASE(iboot_test_mode_fits_overflow_and_zero),
 	KUNIT_CASE(iboot_test_kms_stop_drains_relink_and_hpd),
 	KUNIT_CASE(iboot_test_connector_and_crtc_locking),

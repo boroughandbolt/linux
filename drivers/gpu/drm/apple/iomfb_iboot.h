@@ -41,7 +41,7 @@ struct dcp_iboot_dma {
  * scanned out tore every frame. Three, so the one written next left the
  * screen a frame ago.
  */
-#define DCP_IBOOT_SCANOUT_BUFS 3
+#define DCP_IBOOT_SCANOUT_BUFS 4
 
 struct dcp_iboot {
 	struct drm_device drm;
@@ -73,6 +73,11 @@ struct dcp_iboot {
 	ktime_t retired[DCP_IBOOT_SCANOUT_BUFS];
 	/* the last SET_SURFACE of a new buffer */
 	ktime_t last_swap;
+	/* Rate of the vblank timer and the swaps, 16.16 */
+	u32 timer_fps;
+	/* The tick count when the running commit began to copy */
+	u64 flip_vblank;
+	bool flip_vblank_ref;
 	/*
 	 * A frame written within one refresh of the last swap waits in
 	 * scan[pending] (-1: none) for swap_timer, at most one swap per
